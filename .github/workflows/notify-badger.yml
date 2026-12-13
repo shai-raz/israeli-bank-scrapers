@@ -1,0 +1,41 @@
+# Tells Badger Budget that master moved. Its "Bump scrapers fork" workflow then opens a pull request that moves
+# Badger's pin to this commit.
+#
+# Needs the BADGER_BOT_TOKEN secret: a fine-grained token for shai-raz/badger-budget with Contents and Pull requests set
+# to read and write (repository_dispatch needs Contents). Badger uses the same token to open its pull request.
+
+name: Notify Badger
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    if: github.repository == 'shai-raz/israeli-bank-scrapers'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find the upstream release this commit includes
+        id: version
+        run: |
+          git fetch --quiet --no-tags https://github.com/eshaham/israeli-bank-scrapers '+refs/tags/v*:refs/tags/v*'
+          echo "version=$(git describe --tags --abbrev=0 --match 'v*' HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger Badger's bump
+        env:
+          GH_TOKEN: ${{ secrets.BADGER_BOT_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh api repos/shai-raz/badger-budget/dispatches \
+            -f event_type=scrapers-updated \
+            -f "client_payload[sha]=$GITHUB_SHA" \
+            -f "client_payload[upstream_version]=$VERSION"
+          echo "Asked Badger to bump to $GITHUB_SHA (upstream $VERSION)."

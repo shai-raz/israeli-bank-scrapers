@@ -1,0 +1,142 @@
+# Opens a pull request that merges the latest upstream release into this fork. Upstream's releases can't trigger a
+# workflow here, so this checks hourly. A release that doesn't merge cleanly opens an issue instead. Each release gets
+# one pull request or issue: closing it without merging stops the reminders for that release, and a newer release's
+# pull request closes the older open one.
+#
+# Needs the UPSTREAM_SYNC_TOKEN secret: a fine-grained token for this repository with Contents, Pull requests, Issues
+# and Workflows set to read and write. The default GITHUB_TOKEN can't push changes to upstream's workflow files, and
+# pull requests it opens don't run CI.
+
+name: Upstream sync
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-sync
+
+jobs:
+  sync:
+    if: github.repository == 'shai-raz/israeli-bank-scrapers'
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM: eshaham/israeli-bank-scrapers
+      GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+
+      - name: Find the latest upstream release
+        id: release
+        run: |
+          tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected upstream release tag: $tag"
+            exit 1
+          fi
+          # Tags stay local: nothing here pushes tags.
+          git fetch --quiet --no-tags "https://github.com/$UPSTREAM" '+refs/tags/v*:refs/tags/v*'
+          {
+            echo "tag=$tag"
+            echo "branch=upstream-sync/$tag"
+            echo "issue_title=Upstream $tag doesn't merge cleanly"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Skip a release that is already merged, proposed or reported
+        id: check
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          BRANCH: ${{ steps.release.outputs.branch }}
+          ISSUE_TITLE: ${{ steps.release.outputs.issue_title }}
+        run: |
+          skip() { echo "$1"; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0; }
+          git merge-base --is-ancestor "$TAG" HEAD && skip "$TAG is already merged."
+          prs=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=all&head=$GITHUB_REPOSITORY_OWNER:$BRANCH" --jq length)
+          [ "$prs" -gt 0 ] && skip "A pull request for $TAG already exists."
+          issues=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" \
+            --jq '[.[] | select(.pull_request == null and .title == env.ISSUE_TITLE)] | length')
+          [ "$issues" -gt 0 ] && skip "An issue for $TAG already exists."
+          echo "$TAG is new."
+
+      - name: Merge the release
+        id: merge
+        if: steps.check.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          BRANCH: ${{ steps.release.outputs.branch }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898283+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$BRANCH"
+          if git merge --no-ff -m "Merge upstream $TAG into fork" "$TAG"; then
+            git push origin "$BRANCH"
+            echo "clean=true" >> "$GITHUB_OUTPUT"
+          else
+            git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
+            git merge --abort
+            echo "clean=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open the pull request
+        if: steps.merge.outputs.clean == 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          BRANCH: ${{ steps.release.outputs.branch }}
+        run: |
+          body="$RUNNER_TEMP/body.md"
+          {
+            echo "Merges upstream [$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG) into the fork. It merged without conflicts; CI on this pull request runs the tests and the build."
+            echo
+            echo "Use a **merge commit**, not squash, so upstream's history stays in the fork and later syncs stay clean. Merging tells Badger Budget, which opens its own pull request to move its pin."
+            echo
+            echo "## Upstream releases included"
+          } > "$body"
+          # Every release this merge brings in: in the new tag's history but not yet in master.
+          gh api "repos/$UPSTREAM/releases?per_page=30" --jq '.[] | select(.draft | not) | .tag_name' |
+            while read -r t; do
+              git rev-parse -q --verify "refs/tags/$t" > /dev/null || continue
+              git merge-base --is-ancestor "$t" "$TAG" || continue
+              git merge-base --is-ancestor "$t" origin/master && continue
+              { echo; echo "### $t"; echo; gh api "repos/$UPSTREAM/releases/tags/$t" --jq .body; } >> "$body"
+            done
+          # Keep within GitHub's limit on a pull request body.
+          head -c 60000 "$body" > "$body.cut"
+          url=$(gh pr create --base master --head "$BRANCH" --title "build: merge upstream $TAG" --body-file "$body.cut")
+          echo "Opened $url"
+          gh pr list --state open --json number,headRefName \
+            --jq '.[] | select((.headRefName | startswith("upstream-sync/")) and .headRefName != env.BRANCH) | .number' |
+            while read -r n; do
+              gh pr close "$n" --delete-branch --comment "Superseded by $url."
+            done
+
+      - name: Report the conflict
+        if: steps.merge.outputs.clean == 'false'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          ISSUE_TITLE: ${{ steps.release.outputs.issue_title }}
+        run: |
+          body="$RUNNER_TEMP/issue.md"
+          {
+            echo "Upstream [$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG) conflicts with this fork's changes in:"
+            echo
+            # shellcheck disable=SC2016 # Literal backticks: Markdown code spans.
+            sed 's/^/- `/; s/$/`/' "$RUNNER_TEMP/conflicts.txt"
+            echo
+            echo "To merge it by hand:"
+            echo
+            echo '```sh'
+            echo "git fetch --no-tags https://github.com/$UPSTREAM refs/tags/$TAG:refs/tags/$TAG"
+            echo "git switch -c upstream-sync/$TAG origin/master"
+            echo "git merge --no-ff $TAG"
+            echo '```'
+            echo
+            echo "Then resolve the conflicts, push the branch and open a pull request. Once $TAG is in master, this issue can be closed. Closing it without merging stops the reminders for $TAG."
+          } > "$body"
+          gh issue create --title "$ISSUE_TITLE" --body-file "$body"
